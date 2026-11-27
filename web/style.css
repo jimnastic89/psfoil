@@ -1153,3 +1153,49 @@ button[aria-busy=true] {
   #settingsSavePrompt .actions { justify-content: flex-end; }
   .settingsDirty #settings { padding-bottom: 220px; }
 }
+
+#activity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  margin: 0 0 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+#activity[hidden] {
+  display: none
+}
+
+#activity .spinner {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: psfoilSpin .9s linear infinite
+}
+
+#activityText {
+  flex: 1 1 auto
+}
+
+#activityElapsed {
+  flex: none;
+  font-variant-numeric: tabular-nums
+}
+
+@keyframes psfoilSpin {
+  to {
+    transform: rotate(360deg)
+  }
+}
+
+@media (prefers-reduced-motion:reduce) {
+  #activity .spinner {
+    animation-duration: 2.4s
+  }
+}

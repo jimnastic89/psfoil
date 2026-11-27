@@ -2,8 +2,10 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let config, activeStore, entries = [], groups = [], selection, stopped = false;
+let deletionDialogOpen = false;
 let bootConfig;
 let metadataWatcher = false;
+let metadataWarm = false;
 let localEntries = [], installedIds = new Set();
 let historySnapshot = '';
 let settingsBaseline = null;
@@ -23,6 +25,41 @@ const kindName = type => type === 'installed' ? 'Local library' : type === 'ownf
 function message(value = '', error = false) {
     $('message').textContent = value;
     $('message').className = error ? 'error' : '';
+}
+
+// A visible, ticking indicator for anything waiting on the console payload.
+// Nested callers are counted so the bar stays up until the last one finishes.
+let activityDepth = 0, activityLabel = '', activityTimer = 0, activityStart = 0;
+function activity(label = '') {
+    if (label)
+        activityLabel = label;
+    activityDepth += 1;
+    $('activityText').textContent = activityLabel || 'Working';
+    $('activity').hidden = false;
+    if (!activityTimer) {
+        activityStart = Date.now();
+        activityTimer = setInterval(() => {
+            $('activityElapsed').textContent = ' ' + Math.round((Date.now() - activityStart) / 1000) + 's';
+        }, 250);
+    }
+}
+// Relabel the current activity without claiming another nested slot, so a
+// long step inside one task can report progress and still be closed once.
+function activityLabelSet(label) {
+    activityLabel = label;
+    if (activityDepth)
+        $('activityText').textContent = label;
+}
+function activityDone() {
+    activityDepth = Math.max(0, activityDepth - 1);
+    if (activityDepth)
+        return;
+    clearInterval(activityTimer);
+    activityTimer = 0;
+    activityStart = 0;
+    activityLabel = '';
+    $('activity').hidden = true;
+    $('activityElapsed').textContent = '';
 }
 
 function show(id, push = true) {
@@ -204,11 +241,19 @@ async function task(button, action) {
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
     message();
+    let pending = false;
+    const timer = setTimeout(() => {
+        pending = true;
+        activity();
+    }, 400);
     try {
         await action();
     } catch (e) {
         message(e.message, true);
     } finally {
+        clearTimeout(timer);
+        if (pending)
+            activityDone();
         button.disabled = false;
         button.removeAttribute('aria-busy');
     }
@@ -227,11 +272,30 @@ function artwork(entry) {
             const parsed = new URL(url, location.href);
             if ((parsed.origin === location.origin || parsed.protocol === 'https:') && !parsed.username && !parsed.password) {
                 const img = document.createElement('img');
-                img.src = url;
                 img.alt = '';
                 img.loading = 'lazy';
                 img.referrerPolicy = 'no-referrer';
-                img.onerror = load;
+                // The payload caches artwork in the background and answers 404
+                // until the image is ready, so poll with a backoff that outlasts
+                // a couple of queued CDN downloads before falling back.
+                const delays = [600, 1200, 2400, 4000];
+                let attempt = 0;
+                const retry = () => {
+                    if (parsed.origin !== location.origin || attempt >= delays.length) {
+                        load();
+                        return;
+                    }
+                    const delay = delays[attempt];
+                    attempt += 1;
+                    setTimeout(() => {
+                        // Skip the request when the tile was re-rendered meanwhile.
+                        if (!img.isConnected)
+                            return;
+                        img.src = url + (url.includes('?') ? '&' : '?') + 'retry=' + attempt;
+                    }, delay);
+                };
+                img.onerror = retry;
+                img.src = url;
                 art.textContent = '';
                 art.append(img);
             } else
@@ -245,7 +309,16 @@ function artwork(entry) {
 }
 
 async function home(push = true) {
-    config = bootConfig || await api('settings');
+    if (bootConfig)
+        config = bootConfig;
+    else {
+        activity('Loading stores...');
+        try {
+            config = await api('settings');
+        } finally {
+            activityDone();
+        }
+    }
     bootConfig = undefined;
     $('lanAddress').textContent = 'http://' + location.host;
     $('storeGrid').textContent = '';
@@ -274,7 +347,36 @@ async function home(push = true) {
     }).catch(() => {});
 }
 
-async function ensureLibraryMetadata(refreshOnReady = false) {
+// Start the titledb refresh in the background without claiming the activity bar or
+// waiting for it. The installed-games page only needs the filesystem scan; the title
+// names and artwork fill in when this dump lands.
+async function warmMetadata() {
+    if (metadataWarm)
+        return;
+    metadataWarm = true;
+    try {
+        let status = await api('status');
+        while (status.metadata.loading && !stopped) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            status = await api('status');
+        }
+        if (status.metadata.loaded || stopped)
+            return;
+        await api('metadata/refresh', {
+            method: 'POST',
+            body: '{}'
+        });
+    } catch (_) { metadataWarm = false; }
+}
+// Reports title-database progress in the message line while the dump streams in.
+// Deliberately not the activity bar: the catalogue's own activity must clear as
+// soon as the filesystem scan is done, so this cannot look like the page is stuck.
+function metadataProgress(status, prefix = '') {
+    const titles = Number(status.metadata && status.metadata.titles) || 0;
+    return (prefix ? prefix + ' ' : '') + 'Loading title database' +
+        (titles ? ' (' + titles.toLocaleString() + ' titles read)' : ' (86 MB, one time)') + '...';
+}
+async function ensureLibraryMetadata(refreshOnReady = false, prefix = '') {
     if (metadataWatcher)
         return;
     metadataWatcher = true;
@@ -282,20 +384,40 @@ async function ensureLibraryMetadata(refreshOnReady = false) {
         let status = await api('status');
         if (status.metadata.loaded && !refreshOnReady)
             return;
-        if (!status.metadata.loaded)
-            message('Library ready. Loading title metadata in the background…');
-        while (status.metadata.loading && !stopped) {
-            await new Promise(resolve => setTimeout(resolve, 1000));
-            status = await api('status');
-        }
-        if (stopped)
-            return;
-        if (!status.metadata.loaded)
+        if (status.metadata.loading) {
+            message(metadataProgress(status, prefix));
+            while (status.metadata.loading && !stopped) {
+                await new Promise(resolve => setTimeout(resolve, 1000));
+                status = await api('status');
+                if (status.metadata.loading && !stopped)
+                    message(metadataProgress(status, prefix));
+            }
+        } else if (!status.metadata.loaded) {
+            // Nothing saved yet: ask the payload to download it in the background.
+            message(metadataProgress(status, prefix));
             await api('metadata/refresh', {
                 method: 'POST',
                 body: '{}'
             });
-        if (activeStore && activeStore.type === 'installed' && !$('catalogue').hidden) {
+            while (!stopped) {
+                await new Promise(resolve => setTimeout(resolve, 1000));
+                status = await api('status');
+                if (status.metadata.error)
+                    throw new Error(status.metadata.error);
+                if (!status.metadata.loading)
+                    break;
+                message(metadataProgress(status, prefix));
+            }
+        }
+        if (stopped)
+            return;
+        if (status.metadata.error)
+            throw new Error(status.metadata.error);
+        if (!status.metadata.loaded)
+            throw new Error('Title database did not finish loading');
+        // Metadata is in memory now, so re-serve the catalogue from the cache: the
+        // titles and artwork fill in without waiting on the store or the disk.
+        if (activeStore && !$('catalogue').hidden) {
             const selected = selection;
             await openStore(activeStore, false);
             const group = groups.find(g => g.id === selected);
@@ -304,33 +426,20 @@ async function ensureLibraryMetadata(refreshOnReady = false) {
         }
     } catch (error) {
         if (activeStore && activeStore.type === 'installed')
-            message('Library ready. Title metadata unavailable: ' + error.message, true);
+            message('Titles shown without metadata. ' + error.message, true);
     } finally {
         metadataWatcher = false;
     }
 }
 
-async function openStore(store, push = true) {
-    message('Loading catalogue…');
-    let libraryError = '';
-    const catalogue = await api(store.type === 'installed' ? 'library' : 'stores/' + encodeURIComponent(store.id) + '/catalogue');
-    config = await api('settings');
-    if (store.type === 'installed')
-        updateInstalled(catalogue.items);
-    else {
-        try {
-            const library = await api('library');
-            updateInstalled(library.items);
-            if (library.warnings.length)
-                libraryError = library.warnings.join('\n');
-        } catch (e) {
-            updateInstalled([]);
-            libraryError = 'Could not read installed games: ' + e.message;
-        }
-    }
-    activeStore = store;
-    entries = catalogue.items;
-    selection = undefined;
+// Bumped on every catalogue load so a background refresh can tell whether the
+// page it was started for is still on screen.
+let catalogueGeneration = 0;
+// Turns a catalogue response into the grouped list the page renders. Kept apart
+// from openStore so a background refresh can swap the list without rebuilding the
+// whole screen.
+function applyCatalogue(catalogue) {
+    entries = catalogue.items || [];
     const map = new Map();
     entries.forEach((entry, i) => {
         const id = entry.titleId || 'unknown-' + i;
@@ -350,25 +459,198 @@ async function openStore(store, push = true) {
             group.name = entry.name;
     });
     groups = [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
-    $('storeType').textContent = kindName(store.type);
-    $('storeName').textContent = store.name;
-    $('search').value = '';
-    $('gameDetails').replaceChildren(element('h2', 'Select a game'));
-    $('reload').textContent = store.type === 'installed' ? 'Refresh installed games' : 'Refresh catalogue';
-    $('installedFilter').hidden = store.type === 'installed';
-    $('showInstalled').checked = config.showInstalled === true;
-    $('convertAll').hidden = store.type !== 'installed';
-    $('uploadButton').hidden = store.type !== 'installed';
+}
+
+function renderCatalogueSummary() {
     const compressedGames = groups.filter(g => g.entries.some(e => e.format === 'NSZ')).length;
     $('convertAll').textContent = 'Convert all NSZ (' + compressedGames + ' ' + (compressedGames === 1 ? 'game' : 'games') + ')';
     $('convertAll').disabled = !compressedGames;
     renderGames();
-    show('catalogue', push);
     sizeDetailsPanel();
+}
+
+// Polls the cached catalogue until the background refresh finishes, then swaps in
+// the fresh list. Nothing here blocks the page: the cached titles are already up.
+async function watchCatalogueRefresh(store, generation) {
+    for (let attempt = 0; attempt < 120; attempt++) {
+        if (stopped || generation !== catalogueGeneration)
+            return;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (stopped || generation !== catalogueGeneration)
+            return;
+        let state;
+        try {
+            state = await api('stores/' + encodeURIComponent(store.id) + '/catalogue?peek=1');
+        } catch (_) {
+            return;
+        }
+        if (state.refreshing)
+            continue;
+        if (state.refreshError) {
+            message('Showing the cached catalogue. Refresh failed: ' + state.refreshError, true);
+            return;
+        }
+        if (!state.cached)
+            continue;
+        const selected = selection;
+        applyCatalogue(state);
+        if (selected) {
+            const group = groups.find(g => g.id === selected);
+            if (group)
+                selectGame(group);
+        }
+        renderCatalogueSummary();
+        message('Catalogue refreshed from ' + store.name + '.');
+        return;
+    }
+}
+
+// Polls the installed-games scan until the walk finishes, then swaps in the
+// complete list. The titles are already on screen, so this only fills in the
+// packages the scan had to reconcile. It is deliberately silent in the global
+// activity bar: a background storage check must never make the UI look blocked.
+async function watchLibraryScan(generation) {
+    try {
+        for (let attempt = 0; attempt < 300; attempt++) {
+            if (stopped || generation !== catalogueGeneration || $('catalogue').hidden)
+                return;
+            // Poll quickly at first: the walk usually publishes within a second and
+            // the page should fill in as soon as it does.
+            await new Promise(resolve => setTimeout(resolve, attempt < 12 ? 250 : 1000));
+            if (stopped || generation !== catalogueGeneration || $('catalogue').hidden)
+                return;
+            let state;
+            try {
+                state = await api('library');
+            } catch (_) {
+                return;
+            }
+            if (state.scanning) {
+                // The payload publishes cache/filename entries as it discovers
+                // them. Render that partial snapshot now instead of withholding
+                // the entire list until the filesystem walk has completed.
+                const selected = selection;
+                applyCatalogue(state);
+                if (selected && !deletionDialogOpen) {
+                    const group = groups.find(g => g.id === selected);
+                    if (group)
+                        selectGame(group);
+                }
+                renderCatalogueSummary();
+                continue;
+            }
+            const selected = selection;
+            applyCatalogue(state);
+            if (selected && !deletionDialogOpen) {
+                const group = groups.find(g => g.id === selected);
+                if (group)
+                    selectGame(group);
+            }
+            renderCatalogueSummary();
+            // The "reading packages" note is only true while the walk runs.
+            if (!state.metadata || state.metadata.loaded !== false)
+                message('');
+            return;
+        }
+    } finally {}
+}
+
+async function openStore(store, push = true, forceRefresh = false) {
+    const installed = store.type === 'installed';
+    deletionDialogOpen = false;
+    const generation = ++catalogueGeneration;
+    activeStore = store;
+    entries = [];
+    groups = [];
+    selection = undefined;
+    $('storeType').textContent = kindName(store.type);
+    $('storeName').textContent = store.name;
+    $('search').value = '';
+    $('count').textContent = '';
+    $('games').replaceChildren();
+    $('gameDetails').replaceChildren(element('h2', 'Select a game'));
+    $('reload').textContent = installed ? 'Refresh installed games' : 'Refresh catalogue';
+    $('installedFilter').hidden = installed;
+    $('convertAll').hidden = !installed;
+    $('uploadButton').hidden = !installed;
+    show('catalogue', push);
+    activity(installed ? 'Reading installed games...' : 'Reading store catalogue...');
+    let libraryError = '';
+    let catalogue;
+    // The installed-games walk outlives the first response, but never owns the
+    // global activity bar: cached titles are usable while reconciliation runs.
+    let watching = false;
+    try {
+        const refresh = forceRefresh ? '?refresh=1' : '';
+        catalogue = await api(installed ? 'library' + refresh : 'stores/' + encodeURIComponent(store.id) + '/catalogue' + refresh);
+        activityLabelSet(installed ? 'Reading settings...' : 'Reading installed games...');
+        config = await api('settings');
+        if (installed)
+            updateInstalled(catalogue.items);
+        else {
+            try {
+                const library = await api('library');
+                updateInstalled(library.items);
+                if (library.warnings.length)
+                    libraryError = library.warnings.join('\n');
+            } catch (e) {
+                updateInstalled([]);
+                libraryError = 'Could not read installed games: ' + e.message;
+            }
+        }
+        watching = false;
+    } catch (error) {
+        $('games').replaceChildren(element('p', 'Could not load this catalogue: ' + error.message, 'muted'));
+        throw error;
+    } finally {
+        if (!watching)
+            activityDone();
+    }
+    if (generation !== catalogueGeneration) {
+        if (watching)
+            activityDone();
+        return;
+    }
+    selection = undefined;
+    applyCatalogue(catalogue);
+    $('showInstalled').checked = config.showInstalled === true;
+    renderCatalogueSummary();
+    const scanMs = Number(catalogue.scanMs) || 0;
+    const metadataLoaded = !catalogue.metadata || catalogue.metadata.loaded !== false;
+    const metadataPending = installed && catalogue.metadataReady === false;
+    const scanning = installed && catalogue.scanning === true;
     const warning = libraryError || (catalogue.warnings && catalogue.warnings.length ? catalogue.warnings.join('\n') : '');
-    message(warning, Boolean(warning));
-    if (store.type === 'installed')
-        ensureLibraryMetadata(catalogue.metadataReady === false);
+    let note = '';
+    if (warning)
+        note = warning;
+    else if (scanning) {
+        note = 'Showing ' + groups.length + ' installed ' + (groups.length === 1 ? 'title' : 'titles') +
+            '. Updating the library in the background...';
+    } else if (metadataPending) {
+        // Titles are listed straight away from the filesystem; the title database
+        // fills in names and artwork asynchronously and the page refreshes itself
+        // when it lands.
+        const read = Number(catalogue.metadata && catalogue.metadata.titles) || 0;
+        note = 'Showing ' + groups.length + ' installed ' + (groups.length === 1 ? 'title' : 'titles') +
+            ' without metadata. The title database is still loading' +
+            (read ? ' (' + read.toLocaleString() + ' titles read so far)' : '') + '...';
+    } else if (catalogue.cached && catalogue.refreshing)
+        note = 'Showing the cached catalogue. Refreshing from ' + store.name + ' in the background...';
+    else if (installed && scanMs >= 1000) {
+        const inspected = Number(catalogue.inspected) || 0;
+        const inspectMs = Number(catalogue.inspectMs) || 0;
+        note = 'Read ' + catalogue.items.length + ' installed entries in ' + (scanMs / 1000).toFixed(1) + ' s' +
+            (inspected ? ' (' + inspected + ' ' + (inspected === 1 ? 'package' : 'packages') + ' inspected in ' + (inspectMs / 1000).toFixed(1) + ' s)' : '') + '.';
+    }
+    message(note, Boolean(warning));
+    if (scanning)
+        watchLibraryScan(generation);
+    if (metadataPending)
+        ensureLibraryMetadata(true, 'Showing ' + groups.length + ' installed ' + (groups.length === 1 ? 'title' : 'titles') + ' without metadata.');
+    else if (!installed && !metadataLoaded)
+        ensureLibraryMetadata(false);
+    if (!installed && catalogue.refreshing)
+        watchCatalogueRefresh(store, generation);
 }
 
 function renderGames() {
@@ -554,6 +836,7 @@ function confirmDeletion(group, items) {
     const files = [...new Map(items.filter(e => e.fileId).map(e => [e.fileId, e])).values()];
     if (!files.length)
         return;
+    deletionDialogOpen = true;
     const panel = $('gameDetails');
     panel.replaceChildren(element('h2', 'Delete installed files?'), element('p', 'These files will be permanently deleted. Any other content bundled inside them will also be removed.'));
     const list = element('ul');
@@ -573,7 +856,10 @@ function confirmDeletion(group, items) {
         await openStore(activeStore, false);
         message(result.errors.length ? result.errors.map(e => e.path + ': ' + e.error).join('\n') : result.deleted.length + ' file(s) deleted.', Boolean(result.errors.length));
     });
-    cancel.onclick = () => selectGame(group);
+    cancel.onclick = () => {
+        deletionDialogOpen = false;
+        selectGame(group);
+    };
     panel.append(remove, cancel);
     panel.scrollTop = 0;
     sizeDetailsPanel();
@@ -859,7 +1145,7 @@ $('showInstalled').onchange = () => task($('showInstalled'), async() => {
         throw e;
     }
 });
-$('reload').onclick = () => task($('reload'), () => openStore(activeStore));
+$('reload').onclick = () => task($('reload'), () => openStore(activeStore, true, true));
 $('settingsForm').onsubmit = e => e.preventDefault();
 $('settingsForm').addEventListener('input', updateSettingsPrompt);
 $('settingsForm').addEventListener('change', updateSettingsPrompt);
@@ -899,12 +1185,24 @@ $('repairTile').onclick = () => task($('repairTile'), async() => {
     message(result.tile);
 });
 $('metadataRefresh').onclick = () => task($('metadataRefresh'), async() => {
-    message('Downloading titledb metadata…');
-    const result = await api('metadata/refresh', {
-        method: 'POST',
-        body: '{}'
-    });
-    message('Cached metadata for ' + result.titles + ' titles. Reopen a store to apply it.');
+    activity('Downloading titledb metadata...');
+    try {
+        let status = await api('metadata/refresh', {
+            method: 'POST',
+            body: '{}'
+        });
+        while (status.metadata.loading && !stopped) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            status = await api('status');
+            if (status.metadata.error)
+                throw new Error(status.metadata.error);
+        }
+        if (status.metadata.error)
+            throw new Error(status.metadata.error);
+        message('Cached metadata for ' + status.metadata.titles + ' titles. Reopen a store to apply it.');
+    } finally {
+        activityDone();
+    }
 });
 
 async function refreshDownloads() {
@@ -913,6 +1211,7 @@ async function refreshDownloads() {
     } = await api('downloads');
     const completed = jobs.filter(job => job.status === 'completed' && !observedCompletions.has(job.id));
     if (completed.length) {
+        activity('Refreshing installed games...');
         try {
             updateInstalled((await api('library')).items);
             if (activeStore && !$('catalogue').hidden) {
@@ -925,7 +1224,9 @@ async function refreshDownloads() {
                 } else
                     renderGames();
             }
-        } catch (_) {}
+        } catch (_) {} finally {
+            activityDone();
+        }
         completed.forEach(job => observedCompletions.add(job.id));
     }
     const active = jobs.filter(job => ['queued', 'downloading', 'converting', 'inspecting'].includes(job.status));
@@ -1045,6 +1346,9 @@ $('retryBoot').onclick = () => location.reload();
         await home(false);
         $('bootLoading').hidden = true;
         document.body.classList.remove('booting');
+        // The 86 MiB titledb dump is the slowest thing PSFoil does. Start it here,
+        // in the background, so opening "Installed games" never waits on it.
+        warmMetadata();
         refreshDownloads().catch(() => {});
     } catch (error) {
         $('bootLoadingText').textContent = 'Could not load PSFoil: ' + error.message;

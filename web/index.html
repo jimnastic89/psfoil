@@ -20,6 +20,7 @@
             id="quitButton" type="button" class="secondary">Quit</button></header>
     <main><button id="uploadActivity" type="button" hidden><span id="uploadActivityText"></span><progress id="uploadActivityProgress" max="1" value="0"></progress></button><button id="downloadActivity" type="button" hidden><span id="downloadActivityText"></span><progress
                 id="downloadProgress" max="1"></progress></button>
+        <div id="activity" role="status" aria-live="polite" hidden><span class="spinner" aria-hidden="true"></span><span id="activityText">Working</span><span id="activityElapsed" class="muted" aria-hidden="true"></span></div>
         <p id="message" role="status" aria-live="polite"></p>
         <section id="stores" hidden>
             <div class="heading">

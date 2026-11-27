@@ -9,8 +9,8 @@ root = Path(__file__).resolve().parent.parent
 out = root / 'build'
 out.mkdir(exist_ok=True)
 version = (root/'VERSION').read_text().strip()
-if not re.fullmatch(r'\d+\.\d{1,2}', version):
-    raise SystemExit('VERSION must contain a numeric release such as 0.03')
+if not re.fullmatch(r'\d+\.\d{1,2}(?:\.\d{1,2}-\d{2}-\d{2}_\d{4})?', version):
+    raise SystemExit('VERSION must contain a release such as 0.03 or a test version such as 0.27.11-11-27_0945')
 
 png = (root/'assets/icon0.png').read_bytes()
 if png[:8] != b'\x89PNG\r\n\x1a\n' or len(png) < 33 or png[12:16] != b'IHDR':
