@@ -778,6 +778,7 @@ static std::thread library_worker_thread;
 static std::atomic<bool> library_stop{false};
 static void library_request_scan() {
     {std::lock_guard<std::mutex> guard(library_job_lock);library_job_pending=true;}
+    library_stale=true;
     library_queued=true;
     library_job_cv.notify_one();
 }

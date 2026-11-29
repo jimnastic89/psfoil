@@ -139,7 +139,7 @@ struct Section {uint64_t offset,size,crypto;Bytes key,counter;};
 uint64_t ncz_output_size(FILE* input,const Entry& entry) {
     need(entry.size>=0x4010,"Truncated NCZ");auto magic=read(input,entry.offset+0x4000,16);
     need(memcmp(magic.data(),"NCZSECTN",8)==0,"Invalid NCZ section header");auto count=le(magic.data()+8,8);
-    need(count>0&&count<=64&&0x4010+count*64<=entry.size,"Invalid NCZ sections");
+    need(count>0&&count<=0xffff&&0x4010+count*64<=entry.size,"Invalid NCZ sections");
     auto raw=read(input,entry.offset+0x4010,static_cast<size_t>(count*64));uint64_t expected=0x4000;
     for(uint64_t i=0;i<count;i++) {
         auto* p=raw.data()+i*64;auto start=le(p,8),size=le(p+8,8),crypto=le(p+16,8);
@@ -155,7 +155,7 @@ uint64_t ncz_output_size(FILE* input,const Entry& entry) {
 uint64_t decompress_ncz(FILE* input,const Entry& entry,FILE* output,const PackageProgress& progress,uint64_t overall,uint64_t total) {
     need(entry.size>=0x4010,"Truncated NCZ");auto header=read(input,entry.offset,0x4000),magic=read(input,entry.offset+0x4000,16);
     need(memcmp(magic.data(),"NCZSECTN",8)==0,"Invalid NCZ section header");auto count=le(magic.data()+8,8);
-    need(count>0&&count<=64&&0x4010+count*64<=entry.size,"Invalid NCZ sections");
+    need(count>0&&count<=0xffff&&0x4010+count*64<=entry.size,"Invalid NCZ sections");
     auto raw=read(input,entry.offset+0x4010,static_cast<size_t>(count*64));std::vector<Section> sections;
     uint64_t expected=0x4000;
     for(uint64_t i=0;i<count;i++) {

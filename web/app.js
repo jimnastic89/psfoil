@@ -539,17 +539,9 @@ async function watchLibraryScan(generation) {
                 return;
             }
             if (state.scanning) {
-                // The payload publishes cache/filename entries as it discovers
-                // them. Render that partial snapshot now instead of withholding
-                // the entire list until the filesystem walk has completed.
-                const selected = selection;
-                applyCatalogue(state);
-                if (selected && !deletionDialogOpen) {
-                    const group = groups.find(g => g.id === selected);
-                    if (group)
-                        selectGame(group);
-                }
-                renderCatalogueSummary();
+                // Keep the existing DOM while the payload publishes partial
+                // snapshots. Rebuilding every tile here restarts its artwork
+                // requests and makes thumbnails visibly flicker.
                 continue;
             }
             const selected = selection;
