@@ -260,7 +260,7 @@ async function task(button, action) {
 }
 
 function artwork(entry) {
-    const art = element('div', '?', 'art');
+    const art = element('div', '', 'art');
     const candidates = [...new Set([entry.artworkUrl, entry.metadata && entry.metadata.iconUrl, entry.metadata && entry.metadata.sourceIconUrl].filter(Boolean))];
     const load = () => {
         const url = candidates.shift();
@@ -272,16 +272,25 @@ function artwork(entry) {
             const parsed = new URL(url, location.href);
             if ((parsed.origin === location.origin || parsed.protocol === 'https:') && !parsed.username && !parsed.password) {
                 const img = document.createElement('img');
+                const spinner = element('span', '', 'artSpinner');
                 img.alt = '';
-                img.loading = 'lazy';
+                // Keep the image in the layout and eager-load it. Hiding it with
+                // display:none while using loading=lazy can prevent the console
+                // browser from starting the request at all.
+                img.loading = 'eager';
+                img.style.visibility = 'hidden';
                 img.referrerPolicy = 'no-referrer';
+                img.decoding = 'async';
                 // The payload caches artwork in the background and answers 404
                 // until the image is ready, so poll with a backoff that outlasts
                 // a couple of queued CDN downloads before falling back.
-                const delays = [600, 1200, 2400, 4000];
+                const delays = [500, 1500];
                 let attempt = 0;
                 const retry = () => {
-                    if (parsed.origin !== location.origin || attempt >= delays.length) {
+                    // A local proxy miss means its background cache job has not
+                    // finished. Try the direct titledb/store URL immediately
+                    // instead of making the tile wait through proxy retries.
+                    if (parsed.origin === location.origin || attempt >= delays.length) {
                         load();
                         return;
                     }
@@ -295,9 +304,13 @@ function artwork(entry) {
                     }, delay);
                 };
                 img.onerror = retry;
+                img.onload = () => {
+                    spinner.remove();
+                    img.style.visibility = 'visible';
+                };
                 img.src = url;
                 art.textContent = '';
-                art.append(img);
+                art.append(spinner, img);
             } else
                 load();
         } catch (_) {
@@ -749,7 +762,7 @@ function selectGame(group) {
         }
         panel.append(element('p', new Set(dlc.map(x => x.appId)).size + ' DLC items listed'));
     } else {
-        panel.append(element('p', 'Version: ' + groupSummary(group)), downloadAllButton(group), element('p', 'Catalogue versions and content types are filename hints. The downloaded package is inspected before sorting.'));
+        panel.append(element('p', 'Version: ' + groupSummary(group)), element('p', 'Total size: ' + totalSize(group)), downloadAllButton(group), element('p', 'Catalogue versions and content types are filename hints. The downloaded package is inspected before sorting.'));
     }
     const list = element('ul');
     group.entries.forEach(e => {
@@ -1304,6 +1317,8 @@ function setProgress(progress, job) {
     progress.setAttribute('aria-label', job.name + ' · ' + job.status);
     if (job.status === 'downloading' && job.total)
         progress.value = Math.min(1, job.received / job.total);
+    else if (job.status === 'converting' && job.conversionTotal)
+        progress.value = Math.min(1, (job.converted || 0) / job.conversionTotal);
     else
         progress.removeAttribute('value');
 }

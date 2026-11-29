@@ -327,11 +327,12 @@ static std::string image_mime(const std::string& bytes) {
     return "";
 }
 static bool cached_artwork(const std::string& id,httplib::Response& res) {
-    std::ifstream f(data_dir+"/artwork/"+upper(id)+".img",std::ios::binary);
+    const auto path=data_dir+"/artwork/"+upper(id)+".img";
+    std::ifstream f(path,std::ios::binary);
     if(!f) return false;
-    f.seekg(0,std::ios::end);auto length=f.tellg();if(length<0||length>5*1024*1024) return false;f.seekg(0);
+    f.seekg(0,std::ios::end);auto length=f.tellg();if(length<0||length>5*1024*1024) {f.close();unlink(path.c_str());return false;}f.seekg(0);
     std::string bytes(static_cast<size_t>(length),'\0');f.read(bytes.data(),bytes.size());
-    auto mime=image_mime(bytes);if(!f||mime.empty()) return false;
+    auto mime=image_mime(bytes);if(!f||mime.empty()) {f.close();unlink(path.c_str());return false;}
     // set_header appends to the server's default headers, so drop the default
     // no-store first; otherwise the browser refuses to cache the warmed image.
     res.headers.erase("Cache-Control");
@@ -347,6 +348,7 @@ static void cache_artwork(const std::string& id,const std::string& bytes) {
 // on a slow store or CDN, and a blocked upstream must never exhaust the server's
 // worker pool while the browser is waiting for a catalogue.
 struct ArtworkJob {std::string store,title;};
+struct ArtworkSource {Url url;std::string username,password;};
 static std::mutex artwork_job_lock;
 static std::condition_variable artwork_job_cv;
 static std::deque<ArtworkJob> artwork_jobs;
@@ -354,44 +356,54 @@ static std::set<std::string> artwork_pending;
 static std::map<std::string,std::chrono::steady_clock::time_point> artwork_attempted;
 static std::vector<std::thread> artwork_workers;
 static std::atomic<bool> artwork_stop{false};
+static std::set<std::string> artwork_source_cache_loaded;
 static std::string artwork_key(const ArtworkJob& job) {return job.store+"|"+job.title;}
-static bool artwork_source(const ArtworkJob& job,Url& url,std::string& username,std::string& password) {
+static std::vector<ArtworkSource> artwork_sources(const ArtworkJob& job) {
+    std::vector<ArtworkSource> sources;
     json record;
     if(metadata_lookup(metadata_snapshot(),job.title,record)) {
         const auto source=text(record,"iconUrl");
-        if(!source.empty()) {try {auto parsed=parse_url(source);if(parsed.origin.rfind("https://",0)==0) {url=parsed;return true;}} catch(...) {}}
+        if(!source.empty()) {try {auto parsed=parse_url(source);if(parsed.origin.rfind("https://",0)==0) sources.push_back({parsed,"",""});} catch(...) {}}
     }
     json stores;{std::lock_guard<std::mutex> guard(settings_lock);stores=settings["stores"];}
     for(const auto& store:stores) {
         const auto store_id=text(store,"id");if(!job.store.empty()&&store_id!=job.store) continue;
+        bool load_sidecar=false;
+        {std::lock_guard<std::mutex> guard(artwork_lock);load_sidecar=artwork_source_cache_loaded.insert(store_id).second;}
+        if(load_sidecar) try {
+            auto saved=read_json(data_dir+"/artwork-sources-"+store_id+".json");
+            if(saved.is_object()) {std::lock_guard<std::mutex> guard(artwork_lock);for(auto it=saved.begin();it!=saved.end();++it) if(it.value().is_string()) store_artwork[store_id][it.key()]=it.value().get<std::string>();}
+        } catch(...) {}
         std::string relative;
         {std::lock_guard<std::mutex> guard(artwork_lock);auto found=store_artwork.find(store_id);if(found!=store_artwork.end()) {auto artwork=found->second.find(job.title);if(artwork!=found->second.end()) relative=artwork->second;}}
         if(relative.empty()) continue;
         try {const auto origin=parse_url(text(store,"url")).origin;auto parsed=parse_url(relative[0]=='/'?origin+relative:relative);
             if(parsed.origin!=origin&&parsed.origin.rfind("https://",0)!=0) continue;
-            if(parsed.origin==origin) {username=text(store,"username");password=text(store,"password");}
-            url=parsed;return true;
+            sources.push_back({parsed,parsed.origin==origin?text(store,"username"):"",parsed.origin==origin?text(store,"password"):""});
         } catch(...) {}
     }
-    return false;
+    return sources;
 }
 // 1 = cached, 0 = upstream failed, -1 = no source known yet (metadata or
 // store artwork still loading). The distinction matters: a "no source yet"
 // result must not sit in the retry throttle, or the page would wait a full
 // minute before its next request could start a download.
 static int artwork_download(const ArtworkJob& job) {
-    Url url;std::string username,password;if(!artwork_source(job,url,username,password)) return -1;
-    httplib::Client client(url.origin);
-    client.set_connection_timeout(8);client.set_read_timeout(20);
+    const auto sources=artwork_sources(job);if(sources.empty()) return -1;
+    for(const auto& source:sources) {
+        httplib::Client client(source.url.origin);
+        client.set_connection_timeout(8);client.set_read_timeout(20);
+        client.set_follow_location(true);
 #ifdef PSFOIL_PS5
-    client.set_ca_cert_path("/system/common/cert/CA_LIST.cer");
+        client.set_ca_cert_path("/system/common/cert/CA_LIST.cer");
 #endif
-    client.enable_server_certificate_verification(true);
-    if(!username.empty()) client.set_basic_auth(username,password);
-    std::string bytes;
-    auto result=client.Get(url.path,[&](const char* p,size_t n){if(quit_requested||n>5*1024*1024-bytes.size()) return false;bytes.append(p,n);return true;});
-    if(!result||result->status!=200||image_mime(bytes).empty()) return 0;
-    cache_artwork(job.title,bytes);return 1;
+        client.enable_server_certificate_verification(true);
+        if(!source.username.empty()) client.set_basic_auth(source.username,source.password);
+        std::string bytes;
+        auto result=client.Get(source.url.path,[&](const char* p,size_t n){if(quit_requested||n>5*1024*1024-bytes.size()) return false;bytes.append(p,n);return true;});
+        if(result&&result->status==200&&image_mime(bytes)!="") {cache_artwork(job.title,bytes);return 1;}
+    }
+    return 0;
 }
 static void artwork_worker_main() {
     while(true) {
@@ -514,7 +526,7 @@ static bool library_restore_cache() {
         std::string path=entry.first;
         off_t cached_size=-1;
         for(auto item:entry.second.second) {
-            if(cached_size<0&&item.contains("size")&&item["size"].is_number())
+            if(cached_size<0&&entry.second.first.rfind("download:",0)!=0&&item.contains("size")&&item["size"].is_number())
                 cached_size=static_cast<off_t>(item["size"].get<uint64_t>());
             item["fileId"]=file_id;
             enrich_local(item,snapshot,titles);
@@ -530,6 +542,53 @@ static bool library_restore_cache() {
     library_stale=false;
     library_has_snapshot=true;
     return true;
+}
+// Publish completed downloads directly into the installed snapshot. The output
+// path and title identity are already known when package verification completes,
+// so waiting for a storage walk here would only delay a file that is already
+// ready to display.
+static void library_merge_completed_downloads() {
+    const auto jobs=download_list();
+    const auto snapshot=metadata_snapshot();
+    std::lock_guard<std::mutex> guard(library_lock);
+    if(!library_published) return;
+    auto next=*library_published;
+    bool changed=false;
+    for(const auto& job:jobs) {
+        if(text(job,"status")!="completed") continue;
+        const auto path=text(job,"destination"),app_id=upper(text(job,"titleId"));
+        if(path.empty()||app_id.size()!=16||!library_published) continue;
+        const auto file_id=entry_id(path);
+        bool present=false;
+        for(const auto& item:next["items"]) if(text(item,"fileId")==file_id) {present=true;break;}
+        if(present) continue;
+        const auto kind=text(job,"kind","BASE");
+        auto base_id=app_id;
+        try {
+            const auto number=std::stoull(app_id,nullptr,16);
+            std::ostringstream formatted;formatted<<std::uppercase<<std::hex<<std::setw(16)<<std::setfill('0')<<(number&~uint64_t(0x1fff));
+            base_id=formatted.str();
+        } catch(...) {}
+        const auto dot=path.find_last_of('.');
+        const auto format=dot==std::string::npos?"":upper(path.substr(dot+1));
+        json item={{"titleId",base_id},{"appId",app_id},{"kind",kind},{"version",job.value("version",0)},
+            {"name",text(job,"name","Game")},{"size",job.value("received",json(nullptr))},{"path",path},
+            {"format",format}};
+        enrich_local(item,snapshot,known_titles);
+        item["fileId"]=file_id;
+        next["items"].push_back(std::move(item));
+        library_files[path]={"download:"+text(job,"id"),json::array({next["items"].back()})};
+        const auto size=next["items"].back().value("size",json(nullptr));
+        // `received` is the source/download size, not necessarily the final
+        // published file size (conversion and repackaging can change it).
+        local_files[file_id]={path,"",0,0,-1,0,false};
+        changed=true;
+    }
+    if(!changed) return;
+    next["files"]=library_files.size();next["cachedScan"]=true;next["cacheOnly"]=true;
+    library_published=std::make_shared<const json>(std::move(next));
+    library_has_snapshot=true;library_stale=false;
+    save_library_cache_locked();
 }
 struct LibraryFilename {
     std::string label,ext,title_id,base_id,kind;
@@ -1106,11 +1165,21 @@ static json catalogue_artwork(const std::string& id) {
     auto found=store_artwork.find(id);
     return found==store_artwork.end()?json::object():json(found->second);
 }
+static void persist_artwork_sources(const std::string& id,const json& artwork) {
+    if(!artwork.is_object()) return;
+    try {
+        const auto path=data_dir+"/artwork-sources-"+id+".json";
+        std::ofstream f(path+".tmp",std::ios::binary|std::ios::trunc);f<<artwork.dump();f.close();
+        if(!f||rename((path+".tmp").c_str(),path.c_str())!=0) unlink((path+".tmp").c_str());
+    } catch(...) {}
+}
 static void restore_catalogue_artwork(const std::string& id,const json& artwork) {
     if(!artwork.is_object()) return;
     std::lock_guard<std::mutex> guard(artwork_lock);
     auto& target=store_artwork[id];
     for(auto it=artwork.begin();it!=artwork.end();++it) if(it.value().is_string()) target[it.key()]=it.value().get<std::string>();
+    artwork_source_cache_loaded.insert(id);
+    persist_artwork_sources(id,artwork);
 }
 // A cached catalogue is only valid for the store definition that produced it, so
 // editing a store's URL, type or username invalidates its cache instead of serving
@@ -1141,6 +1210,7 @@ static void store_catalogue_cache(const std::string& id,const std::string& sourc
         f.close();
         if(!f||rename((path+".tmp").c_str(),path.c_str())!=0) unlink((path+".tmp").c_str());
     } catch(...) {}
+    persist_artwork_sources(id,artwork);
 }
 static bool load_catalogue_cache(const std::string& id,const std::string& source,
         std::shared_ptr<const json>& value,std::shared_ptr<const json>& sources,std::shared_ptr<const json>& artwork) {
@@ -1335,6 +1405,7 @@ int main(int argc,char** argv) {
             // The response is always the published scan: this request never waits
             // for the filesystem walk. `scanning` tells the page to poll until the
             // walk has finished, `metadataReady` until the titledb has landed.
+            library_merge_completed_downloads();
             if(req.has_param("refresh")) library_request_scan();
             auto library=installed_games();
             // Warm the artwork for the games the page is about to show, so the

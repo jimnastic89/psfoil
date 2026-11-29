@@ -136,6 +136,22 @@ std::vector<ContentInfo> inspect_nca(FILE* f,const Entry& e,const std::map<std::
     need(!out.empty(),"No application CNMT found");return out;
 }
 struct Section {uint64_t offset,size,crypto;Bytes key,counter;};
+uint64_t ncz_output_size(FILE* input,const Entry& entry) {
+    need(entry.size>=0x4010,"Truncated NCZ");auto magic=read(input,entry.offset+0x4000,16);
+    need(memcmp(magic.data(),"NCZSECTN",8)==0,"Invalid NCZ section header");auto count=le(magic.data()+8,8);
+    need(count>0&&count<=64&&0x4010+count*64<=entry.size,"Invalid NCZ sections");
+    auto raw=read(input,entry.offset+0x4010,static_cast<size_t>(count*64));uint64_t expected=0x4000;
+    for(uint64_t i=0;i<count;i++) {
+        auto* p=raw.data()+i*64;auto start=le(p,8),size=le(p+8,8),crypto=le(p+16,8);
+        if(i==0&&start>0x4000) expected=add(start,size);
+        else {
+            if(i==0&&start<0x4000) {need(size>=0x4000-start,"Invalid first NCZ section");size-=0x4000-start;start=0x4000;}
+            need(start==expected,"Non-contiguous NCZ sections");expected=add(start,size);
+        }
+        need(size>0&&(crypto==1||crypto==3||crypto==4),"Unsupported NCZ crypto type");
+    }
+    return expected;
+}
 uint64_t decompress_ncz(FILE* input,const Entry& entry,FILE* output,const PackageProgress& progress,uint64_t overall,uint64_t total) {
     need(entry.size>=0x4010,"Truncated NCZ");auto header=read(input,entry.offset,0x4000),magic=read(input,entry.offset+0x4000,16);
     need(memcmp(magic.data(),"NCZSECTN",8)==0,"Invalid NCZ section header");auto count=le(magic.data()+8,8);
@@ -234,14 +250,15 @@ std::vector<ContentInfo> inspect_package(const std::string& path,const std::stri
 void decompress_nsz(const std::string& input_path,const std::string& output_path,const PackageProgress& progress) {
     File input(fopen(input_path.c_str(),"rb"),fclose);need(static_cast<bool>(input),"Cannot read NSZ");auto length=file_size(input.get());auto files=entries(input.get(),0,length);
     auto hdr=read(input.get(),0,16);auto strings=le(hdr.data()+8,4);uint64_t header=16+files.size()*24+strings;
+    uint64_t total=header;for(const auto& file:files) total=add(total,ends(file.name,".ncz")?ncz_output_size(input.get(),file):file.size);
     File output(fopen(output_path.c_str(),"wb+"),fclose);need(static_cast<bool>(output),"Cannot create NSP output");
     need(fseeko(output.get(),static_cast<off_t>(header),SEEK_SET)==0,"Cannot reserve NSP header");
     std::vector<uint64_t> sizes;uint64_t offset=header;
     for(auto& file:files) {
         uint64_t written=0;
-        if(ends(file.name,".ncz")) {written=decompress_ncz(input.get(),file,output.get(),progress,offset,length);file.name.back()='a';}
+        if(ends(file.name,".ncz")) {written=decompress_ncz(input.get(),file,output.get(),progress,offset,total);file.name.back()='a';}
         else {
-            while(written<file.size) {auto bytes=read(input.get(),file.offset+written,static_cast<size_t>(std::min<uint64_t>(1024*1024,file.size-written)));write(output.get(),bytes.data(),bytes.size());written+=bytes.size();progress(offset+written,length);}
+            while(written<file.size) {auto bytes=read(input.get(),file.offset+written,static_cast<size_t>(std::min<uint64_t>(1024*1024,file.size-written)));write(output.get(),bytes.data(),bytes.size());written+=bytes.size();progress(offset+written,total);}
         }
         sizes.push_back(written);offset=add(offset,written);
     }

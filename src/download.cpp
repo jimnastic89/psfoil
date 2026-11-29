@@ -141,7 +141,7 @@ void run(const DownloadSource& source) {
         auto ready=compressed;
         if(!source.local_path.empty()||package_is_nsz(compressed)) {
             update(source.id,{{"status","converting"}});
-            decompress_nsz(compressed,converted,[&](uint64_t done,uint64_t total){check(source.id);require_space(source.work,1024*1024);update(source.id,{{"converted",done},{"conversionInputSize",total}});});ready=converted;
+            decompress_nsz(compressed,converted,[&](uint64_t done,uint64_t total){check(source.id);require_space(source.work,1024*1024);update(source.id,{{"converted",done},{"conversionTotal",total}});});ready=converted;
             struct stat expanded{};if(stat(converted.c_str(),&expanded)!=0||expanded.st_size<0) throw std::runtime_error("Cannot measure converted NSP");
             update(source.id,{{"converted",expanded.st_size},{"convertedTotal",expanded.st_size}});
         }
